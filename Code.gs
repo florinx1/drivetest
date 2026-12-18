@@ -97,7 +97,7 @@ function doGet() { return json_({ ok: true, msg: 'API ICG Drive Test activ' }); 
 function doPost(e) {
   let req;
   try { req = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'Cerere invalidă.' }); }
-  const READ = ['getUsers', 'login', 'getAll', 'getDocData', 'anaf', 'uploadFoto']; // uploadFoto își ia singur lacătul doar pentru scrieri scurte
+  const READ = ['getUsers', 'login', 'getAll', 'getDocData', 'anaf', 'uploadFoto', 'savePdf', 'emailPdf']; // acestea își iau singure lacătul doar pentru scrieri scurte (Drive și e-mailul rulează fără să blocheze ceilalți utilizatori)
   const lock = LockService.getScriptLock();
   let locked = false;
   try {
@@ -298,22 +298,36 @@ function handle_(action, p, auth) {
       return { url: 'https://drive.google.com/file/d/' + fid + '/view' };
     }
     case 'savePdf': {
+      // doar salvarea în Drive; e-mailul pleacă separat (emailPdf), ca aplicația să nu aștepte după Gmail
       const r = findR(p.id), v = V(r.vehiculId);
       const blob = Utilities.newBlob(Utilities.base64Decode(p.b64), 'application/pdf', p.filename || 'document.pdf');
-      const folder = folderFor_(r, v);
-      folder.getFilesByName(blob.getName()).hasNext() && trashByName_(folder, blob.getName());
+      const lock = LockService.getScriptLock();
+      let folder;
+      lock.waitLock(25000);
+      try { folder = folderFor_(r, v); } finally { lock.releaseLock(); }
+      trashByName_(folder, blob.getName());
       const file = folder.createFile(blob);
       const k = p.kind === 'pv' ? 'pv' : 'contract';
-      const upd = { id: r.id }; upd[k + '_pdf'] = file.getUrl(); upd.drive_folder = folder.getUrl();
-      let emailed = '';
-      if (p.email && r.client_email) {
-        sendDocEmail_(r, v, S, me, blob, k);
-        emailed = r.client_email; upd[k + '_email'] = emailed;
-      }
       let shareUrl = '';
       if (p.share) try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); shareUrl = 'https://drive.google.com/file/d/' + file.getId() + '/view'; } catch (e) {}
-      upsert_('Rezervari', upd);
+      const upd = { id: r.id }; upd[k + '_pdf'] = file.getUrl(); upd.drive_folder = folder.getUrl();
+      lock.waitLock(25000);
+      try { upsert_('Rezervari', upd); } finally { lock.releaseLock(); }
+      let emailed = '';
+      if (p.email && r.client_email) { sendDocEmail_(r, v, S, me, blob, k); emailed = r.client_email; lock.waitLock(25000); try { const u2 = { id: r.id }; u2[k + '_email'] = emailed; upsert_('Rezervari', u2); } finally { lock.releaseLock(); } }
       const out = pub_(); out.saved = { url: file.getUrl(), emailed: emailed, share: shareUrl }; return out;
+    }
+    case 'emailPdf': {
+      // trimite pe e-mail PDF-ul deja salvat în Drive (fără a-l genera și urca din nou)
+      const r = findR(p.id), v = V(r.vehiculId), k = p.kind === 'pv' ? 'pv' : 'contract';
+      if (!r.client_email) throw new Error('Clientul nu are e-mail completat.');
+      const fid = (String(r[k + '_pdf'] || '').match(/[-\w]{25,}/) || [])[0];
+      if (!fid) throw new Error('Documentul nu este încă salvat în Drive.');
+      sendDocEmail_(r, v, S, me, DriveApp.getFileById(fid).getBlob(), k);
+      const lock = LockService.getScriptLock();
+      lock.waitLock(25000);
+      try { const u = { id: r.id }; u[k + '_email'] = r.client_email; upsert_('Rezervari', u); } finally { lock.releaseLock(); }
+      const out = pub_(); out.saved = { emailed: r.client_email }; return out;
     }
     case 'saveRezultat': {
       findR(p.id);
