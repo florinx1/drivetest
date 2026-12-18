@@ -586,6 +586,7 @@ function localHandle(action,p,auth){
     case 'savePdf':{const r=findR(p.id);const k=p.kind==='pv'?'pv_pdf':'contract_pdf';r[k]='demo';
       const to=p.email&&r.client_email?r.client_email:'';if(to){r[p.kind==='pv'?'pv_email':'contract_email']=to;db.outbox.push({to,subject:p.filename,t})}
       return Object.assign(pub(),{saved:{url:'',emailed:to,demo:true}});}
+    case 'emailPdf':{const r=findR(p.id);if(!r.client_email)throw new Error('Clientul nu are e-mail completat.');r[p.kind==='pv'?'pv_email':'contract_email']=r.client_email;db.outbox.push({to:r.client_email,subject:p.kind,t});return Object.assign(pub(),{saved:{emailed:r.client_email}});}
     case 'saveRezultat':{const r=findR(p.id);['rezultat','rezultat_unitati','rezultat_obs'].forEach(k=>{if(k in p)r[k]=p[k]});return pub();}
     case 'addAsteptare':{
       if(!p.vehiculId||!p.dataStart||!p.dataSfarsit||p.dataSfarsit<p.dataStart) throw new Error('Alege o perioadă validă.');
@@ -1513,10 +1514,15 @@ async function openDoc(id,kind,opts={}){
   if(saved) showSaved(saved==='demo'?'':saved,r[kind==='pv'?'pv_email':'contract_email']);
   $('#docBack').onclick=()=>{d.hidden=true;d.innerHTML='';if(!$('#sheet').hidden)openDetail(id)};
   $('#docPrint').onclick=()=>{try{window.print()}catch(e){toast('Printarea nu este disponibilă aici.',1)}};
-  let pdfBlob=null, busy=false;
+  let pdfJob=null, busy=false;
   const bar=()=>$$('#doc .doc-bar button:not(#docBack)');
   const setBusy=v=>{busy=v;bar().forEach(b=>b.disabled=v)};
-  const getPdf=async(quiet)=>{ if(pdfBlob) return pdfBlob; pdfBlob=await makePdf(quiet,(a,n)=>{ if(quiet) status.innerHTML=`<span>Se generează PDF-ul… partea ${a} din ${n}</span>`; }); return pdfBlob; };
+  let pdfQuiet=true;
+  const getPdf=(quiet)=>{ if(!quiet) pdfQuiet=false;
+    if(!pdfJob){ pdfJob=makePdf(true,(a,n)=>{ if(busy) status.innerHTML=`<span>Se generează PDF-ul… partea ${a} din ${n}</span>`; }); pdfJob.catch(()=>{pdfJob=null}); }
+    if(quiet) return pdfJob;
+    $('#loaderTxt').textContent='Se generează PDF-ul…';$('#loader').hidden=false;
+    return pdfJob.finally(()=>{$('#loader').hidden=true}); };
   $('#docPdf').onclick=async()=>{if(busy)return;setBusy(true);try{const b=await getPdf();const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},3000)}catch(e){toast('PDF-ul nu a putut fi generat: '+e.message,1)}finally{setBusy(false)}};
   $('#docShare').onclick=async()=>{
     if(busy)return;setBusy(true);
@@ -1525,19 +1531,33 @@ async function openDoc(id,kind,opts={}){
       else throw new Error('Trimiterea directă nu este suportată de acest browser. Folosește „Descarcă PDF”.');
     }catch(e){if(e.name!=='AbortError')toast(e.message,1)}finally{setBusy(false)}
   };
+  const sendMail=async()=>{
+    const em=(S.db.rezervari.find(x=>x.id===id)||r).client_email; if(!em) return;
+    status.insertAdjacentHTML('beforeend','<span id="mailSt">Se trimite e-mailul în fundal…</span>');
+    try{ const res=applyDb(await withTimeout(api('emailPdf',{id,kind},{quiet:true}),240000,'trimiterea e-mailului a durat prea mult'));
+      const m=$('#mailSt'); if(m) m.outerHTML=`<span>✓ Trimis pe e-mail la ${esc(res&&res.emailed||em)}${DEMO?' (simulat)':''}</span>`;
+      toast('E-mail trimis la '+(res&&res.emailed||em)+'.');
+    }catch(e){ const m=$('#mailSt'); if(m) m.outerHTML=`<span style="color:#FFB4A8">E-mailul nu a plecat: ${esc(e.message)}. Folosește „Retrimite pe e-mail”.</span>`; }
+  };
   const saveDrive=async(email)=>{
-    if(busy)return; setBusy(true);
+    if(busy)return;
+    const cur=S.db.rezervari.find(x=>x.id===id)||r;
+    if(cur[kind==='pv'?'pv_pdf':'contract_pdf']&&cur[kind==='pv'?'pv_pdf':'contract_pdf']!=='demo'&&email){ sendMail(); return; } /* deja în Drive: doar retrimite e-mailul */
+    setBusy(true);
     status.innerHTML='<span>Se generează PDF-ul… Nu bloca telefonul și nu ieși din aplicație până la final.</span>';
+    let ok=false;
     try{
       const b=await withTimeout(getPdf(true),180000,'generarea PDF-ului a durat prea mult'); const b64=await blobToB64(b);
-      status.innerHTML=`<span>Se trimite în Drive${email?' și pe e-mail':''}… (${(b.size/1048576).toFixed(1)} MB)</span>`;
-      const res=applyDb(await withTimeout(api('savePdf',{id,kind,filename:name,b64,email,share:!!docPhone(r)},{quiet:true}),240000,'trimiterea către server a durat prea mult (verifică semnalul)'));
-      showSaved(res&&res.url,res&&res.emailed);
+      status.innerHTML=`<span>Se salvează în Drive… (${(b.size/1048576).toFixed(1)} MB)</span>`;
+      const res=applyDb(await withTimeout(api('savePdf',{id,kind,filename:name,b64,email:false,share:!!docPhone(r)},{quiet:true}),240000,'trimiterea către server a durat prea mult (verifică semnalul)'));
+      showSaved(res&&res.url,'');
       if(res&&res.share) shareUrl=res.share;
       if(docPhone(r)) status.insertAdjacentHTML('beforeend',`<span class="wa-row"><a class="btn wa" href="${esc(waHref())}">Trimite pe WhatsApp la ${esc(docPhone(r))}</a></span>`);
-      toast(res&&res.emailed?`Salvat în Drive și trimis la ${res.emailed}.`:'Salvat în Drive.');
+      $('#docDrive').textContent='Retrimite pe e-mail';
+      toast('Salvat în Drive.'); ok=true;
     }catch(e){status.innerHTML=`<span style="color:#FFB4A8">Nu s-a putut salva: ${esc(e.message)}. Apasă „Salvează în Drive” pentru a reîncerca.</span>`}
     finally{setBusy(false)}
+    if(ok&&email) sendMail();
   };
   $('#docDrive').onclick=()=>saveDrive(!!r.client_email);
   let shareUrl='';
@@ -1550,6 +1570,7 @@ async function openDoc(id,kind,opts={}){
     location.href=waHref();
   };
   if(opts.autoSave) saveDrive(!!opts.email);
+  else setTimeout(()=>{ if(!d.hidden) getPdf(true).catch(()=>{}); },400);
 }
 /* pozele pleacă în paralel (3 deodată), fiecare cu reîncercare; predarea/returul se salvează apoi într-o cerere mică */
 async function uploadPhotos(id,etapa,list){
@@ -1599,12 +1620,12 @@ async function makePdf(quiet,onStep){
     const real=parts.filter(p=>p.textContent.trim()||p.querySelector('img,.pimg'));
     await Promise.all([...host.querySelectorAll('img')].map(i=>i.complete?1:new Promise(r=>{i.onload=i.onerror=r})));
     const mobile=Math.min(window.innerWidth,window.innerHeight)<700;
-    const base={margin:[12,13,14,13],image:{type:'jpeg',quality:mobile?0.8:0.88},jsPDF:{unit:'mm',format:'a4',orientation:'portrait'},pagebreak:{mode:['css','legacy'],avoid:['.avoid','tr','p','li','h4','figure','.pcmp']}};
-    const MAXPX=mobile?9e6:14e6;
+    const base={margin:[12,13,14,13],image:{type:'jpeg',quality:0.8},jsPDF:{unit:'mm',format:'a4',orientation:'portrait'},pagebreak:{mode:['css','legacy'],avoid:['.avoid','tr','p','li','h4','figure','.pcmp']}};
+    const MAXPX=mobile?6e6:9e6, MAXSCALE=1.5; /* ~155 dpi: text clar, PDF de ~2 ori mai mic și generat mai repede */
     let worker=null;
     for(let k=0;k<real.length;k++){
       const el=real[k], h=Math.max(1,el.scrollHeight), w=Math.max(1,el.scrollWidth);
-      const scale=Math.max(1,Math.min(2,Math.sqrt(MAXPX/(w*h))));
+      const scale=Math.max(1,Math.min(MAXSCALE,Math.sqrt(MAXPX/(w*h))));
       const opt=Object.assign({},base,{html2canvas:{scale,useCORS:true,backgroundColor:'#ffffff',logging:false}});
       if(onStep) onStep(k+1,real.length);
       if(k===0) worker=window.html2pdf().set(opt).from(el).toPdf();
